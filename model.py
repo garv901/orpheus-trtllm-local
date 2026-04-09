@@ -1,0 +1,423 @@
+from typing import Any, Iterator
+from transformers import AutoTokenizer
+import torch
+import os
+from snac import SNAC
+from pathlib import Path
+import numpy as np
+import batched
+from typing import List, Awaitable
+import time
+import uuid
+import asyncio
+import threading
+import logging
+
+# force inference mode during the lifetime of the script
+_inference_mode_raii_guard = torch._C._InferenceMode(True)
+# torch.backends.cuda.matmul.allow_tf32 = True
+
+# TODO(veer/michael): test decoder with bfloat16
+
+SNAC_DEVICE = os.environ.get("SNAC_DEVICE", "cuda")
+SNAC_MAX_BATCH = 64
+PREPROCESS_STREAM = torch.Stream(SNAC_DEVICE)
+MAX_CHARACTERS_INPUT = 6144
+MAX_CHUNK_SIZE = 280
+
+SNAC_MODEL_PATH = os.environ.get(
+    "SNAC_MODEL_PATH", str(Path(__file__).parent / "snac_24khz")
+)
+
+
+class SnacModelBatched:
+    def __init__(self):
+        self.dtype_decoder = torch.float32
+        compile_background = False
+        use_compile = True
+        model = SNAC.from_pretrained(SNAC_MODEL_PATH).eval()
+        model = model.to(SNAC_DEVICE)
+
+        model.decoder = model.decoder.to(self.dtype_decoder)
+
+        self.snac_model = model
+        self.stream = torch.Stream(SNAC_DEVICE)
+        if use_compile:
+            if compile_background:
+                # Compile the model in a separate thread, experimental.
+                threading.Thread(target=self.compile, daemon=True).start()
+            else:
+                # Compile the model in the main thread
+                self.compile()
+
+    def compile(self):
+        model = self.snac_model
+        # Compile the model with torch.compile
+        decoder = torch.compile(model.decoder, dynamic=True)
+        quantizer = torch.compile(model.quantizer, dynamic=True)
+        t = time.time()
+        logging.info("starting torch.compile")
+        for bs_size in range(1, max(SNAC_MAX_BATCH, 1)):
+            codes = [
+                torch.randint(1, 4096, (bs_size, 4)).to(SNAC_DEVICE),
+                torch.randint(1, 4096, (bs_size, 8)).to(SNAC_DEVICE),
+                torch.randint(1, 4096, (bs_size, 16)).to(SNAC_DEVICE),
+            ]
+            with torch.inference_mode():
+                intermed = quantizer.from_codes(codes)
+                decoder(intermed.to(self.dtype_decoder))
+        logging.info(f"torch.compile took {time.time() - t:.2f} seconds")
+        self.snac_model.decoder = decoder
+        self.snac_model.quantizer = quantizer
+
+    @batched.dynamically(batch_size=SNAC_MAX_BATCH, timeout_ms=15)
+    def batch_snac_model(
+        self, items: list[dict[str, list[torch.Tensor]]]
+    ) -> list[torch.Tensor]:
+        # Custom processing logic here
+        # return [model.decode(item["codes"]) for item in items]
+        with torch.inference_mode(), torch.cuda.stream(self.stream):
+            all_codes = [codes["codes"] for codes in items]
+            can_be_batched = len(items) > 1 and all(
+                codes[0].shape == all_codes[0][0].shape for codes in all_codes
+            )
+            if can_be_batched:
+                # stacked_codes = [(b,4), (b,8), (b,16)]
+                stacked_codes: tuple[torch.Tensor, torch.Tensor, torch.Tensor] = [
+                    torch.cat(  # codes is list[torch.Tensor]
+                        [item[i] for item in all_codes], dim=0
+                    )
+                    for i in range(3)
+                ]
+                stacked_z_q = self.snac_model.quantizer.from_codes(stacked_codes)
+                output_batched = self.snac_model.decoder(
+                    stacked_z_q.to(self.dtype_decoder)
+                )[:, :, 2048:4096].to(torch.float32)
+
+                out = output_batched.split(
+                    1, dim=0
+                )  # unbatch the output into len(items) tensors of shape (1, 1, x)
+            else:
+                # items can't be batched
+                if len(items) > 1:
+                    # items can't cant be concatenated (no padding)
+                    logging.warning(
+                        "Warning: items can't be batched, using individual decoding."
+                    )
+                # if we have a single item, we need to do the same thing as above
+                # but without concatenating
+                out: list[torch.Tensor] = []
+                for codes in all_codes:
+                    stacked_z_q = self.snac_model.quantizer.from_codes(codes)
+                    out.append(
+                        self.snac_model.decoder(stacked_z_q.to(self.dtype_decoder))[
+                            :, :, 2048:4096
+                        ].to(torch.float32)
+                    )
+            self.stream.synchronize()  # make sure the results are ready
+            return out
+
+
+model_snac = SnacModelBatched()
+
+
+def turn_token_into_id(token_string: int, index: int):
+    """Extract and convert the last custom token ID from a string."""
+    return token_string - 10 - ((index % 7) * 4096)
+
+
+async def tokens_decoder(
+    token_gen, request_id: str, start_time: int
+) -> Iterator[bytes]:
+    """Decoder that pipelines convert_to_audio calls but enforces strict in-order yields.
+
+    token_gen: async generator yielding lists of custom_token N values (ints).
+    Each list corresponds to one streaming step from TRT-LLM's token_ids_diff,
+    already mapped from raw token IDs to custom_token N values via the lookup table.
+
+    IMPORTANT: The producer_task runs as a fire-and-forget asyncio task consuming
+    from engine.generate().  If this generator is abandoned (client disconnect,
+    timeout), the finally block cancels the producer — which in turn closes the
+    engine generator, triggering its own finally block to abort the TRT-LLM
+    request and free the batch slot + KV cache.
+    """
+    audio_queue = asyncio.Queue()
+
+    async def producer(token_gen):
+        buffer: list[int] = []
+        count = 0
+        tft = 0
+        frames_queued = 0
+        try:
+            async for custom_ns in token_gen:
+                if tft == 0:
+                    tft = time.time()
+                for n in custom_ns:
+                    token = turn_token_into_id(n, count)
+                    buffer.append(token)
+                    count += 1
+                    # every 7 tokens -> one frame; once we have at least 28 tokens, we extract the last 28
+                    if count % 7 == 0 and count > 27:
+                        buf_to_proc = buffer[-28:]
+                        task = asyncio.create_task(convert_to_audio(buf_to_proc))
+                        audio_queue.put_nowait(task)
+                        frames_queued += 1
+                        # H2: Log queue depth every 50 frames
+                        # if frames_queued % 50 == 0:
+                        #     logging.info(
+                        #         f"[DIAG] req={request_id} queue_depth={audio_queue.qsize()} "
+                        #         f"frames_queued={frames_queued} asyncio_tasks={len(asyncio.all_tasks())}"
+                        #     )
+        except asyncio.CancelledError:
+            logging.info(f"Producer cancelled for `{request_id}`, cleaning up engine generator")
+            await token_gen.aclose()
+            raise
+        finally:
+            audio_queue.put_nowait(None)
+        elapsed = time.time() - start_time
+        time_to_first_token = tft - start_time if tft else 0
+        time_of_generation = time.time() - tft if tft else 0.001
+        token_generation_speed = count / time_of_generation if time_of_generation > 0 else 0
+        logging.info(
+            f"Finished `{request_id}`, total tokens : {count}, time: {elapsed:.2f}s. "
+            f"tokens/s generation: {token_generation_speed:.2f} (ttft: {time_to_first_token:.2f}s, generation time: {time_of_generation:.2f}s)"
+            f" real-time factor once streaming started: {(token_generation_speed / 100):.2f} "
+        )
+
+    producer_task = asyncio.create_task(producer(token_gen))
+
+    try:
+        while True:
+            # wait for the next audio conversion to finish
+            task: None | Awaitable[bytes | None] = await audio_queue.get()
+            if task is None:
+                break
+            audio_bytes = await task
+            if audio_bytes is not None:
+                yield audio_bytes
+            audio_queue.task_done()
+        await producer_task
+    finally:
+        # If we exit abnormally (client disconnect, timeout, exception),
+        # cancel the producer so it stops consuming from engine.generate().
+        # The producer's CancelledError handler closes the engine generator,
+        # which triggers engine.generate()'s finally block to abort the
+        # TRT-LLM request.
+        if not producer_task.done():
+            producer_task.cancel()
+            try:
+                await producer_task
+            except asyncio.CancelledError:
+                pass
+        # Cancel any pending audio conversion tasks still in the queue
+        while not audio_queue.empty():
+            pending = audio_queue.get_nowait()
+            if pending is not None and isinstance(pending, asyncio.Task) and not pending.done():
+                pending.cancel()
+
+
+@torch.inference_mode()
+async def convert_to_audio(frame_ids: list[int]) -> bytes | None:
+    """Convert a list of token IDs into audio bytes efficiently.
+
+    frame_ids:
+    - list of token IDS (phonemes) of length 28 or less.
+    - 7 tokens = 1 frame
+    """
+    n = len(frame_ids) // 7
+    if n == 0:
+        return None
+
+    arr = torch.tensor(frame_ids[: n * 7], dtype=torch.int32)
+    mat = arr.view(n, 7)
+    codes_0 = mat[:, 0]
+    codes_1 = mat[:, [1, 4]].reshape(-1)
+    codes_2 = mat[:, [2, 3, 5, 6]].reshape(-1)
+    if (
+        ((codes_0 < 0) | (codes_0 > 4096)).any()
+        or ((codes_1 < 0) | (codes_1 > 4096)).any()
+        or ((codes_2 < 0) | (codes_2 > 4096)).any()
+    ):
+        logging.warning("Warn: Invalid token IDs detected, skipping audio generation.")
+        return None
+    with torch.cuda.stream(PREPROCESS_STREAM):
+        codes = [
+            codes_0.unsqueeze(0).to(SNAC_DEVICE),
+            codes_1.unsqueeze(0).to(SNAC_DEVICE),
+            codes_2.unsqueeze(0).to(SNAC_DEVICE),
+        ]
+        # H1: Time the blocking synchronize call
+        # t0 = time.monotonic()
+        PREPROCESS_STREAM.synchronize()  # only queue codes that are ready
+        # sync_ms = (time.monotonic() - t0) * 1000
+
+    # H4: Time the SNAC batched decode
+    # t1 = time.monotonic()
+    audio_hat = await model_snac.batch_snac_model.acall({"codes": codes})
+    # snac_ms = (time.monotonic() - t1) * 1000
+
+    # H1: Time the blocking numpy call
+    # t2 = time.monotonic()
+    audio_np = audio_hat.numpy(force=True)
+    # numpy_ms = (time.monotonic() - t2) * 1000
+
+    # Log if any step is slow (>5ms)
+    # if sync_ms > 5 or snac_ms > 50 or numpy_ms > 5:
+    #     logging.info(
+    #         "[DIAG] convert_to_audio: sync=%.1fms snac=%.1fms numpy=%.1fms",
+    #         sync_ms, snac_ms, numpy_ms,
+        # )
+
+    audio_bytes = (audio_np * 32767).astype(np.int16).tobytes()
+    return audio_bytes
+
+
+class Model:
+    def __init__(self, engine, data_dir: str) -> None:
+        self._engine = engine
+        self._data_dir = data_dir
+        self._model = None
+        self._tokenizer = None
+        self.start_id = [128259]
+        self.end_ids = [128009, 128260, 128261, 128257]
+
+    def load(self) -> None:
+        self._tokenizer = AutoTokenizer.from_pretrained(
+            Path(self._data_dir) / "tokenization"
+        )
+        self.start_tokenized = (
+            self._tokenizer.decode(self.start_id) + self._tokenizer.bos_token
+        )
+        self.end_tokenized = self._tokenizer.decode(self.end_ids)
+
+        self.use_fast_fmt = self._format_prompt_fast(
+            "hello world", "tara"
+        ) == self._format_prompt_slow("hello world", "tara")
+
+    def _format_prompt_slow(self, prompt, voice="tara"):
+        if voice:
+            adapted_prompt = f"{voice}: {prompt}"
+        else:
+            adapted_prompt = prompt
+        input_ids = self._tokenizer.encode(
+            adapted_prompt,
+        )
+        full_ids = self.start_id + input_ids + self.end_ids
+        return self._tokenizer.decode(full_ids)
+
+    def _format_prompt_fast(self, prompt, voice="tara"):
+        token_stream = self.start_tokenized
+        if voice:
+            token_stream += f"{voice}: "
+        token_stream += prompt
+        token_stream += self.end_tokenized
+        return token_stream
+
+    def format_prompt(self, prompt: str, voice="tara"):
+        """Format the prompt for the model."""
+        if self.use_fast_fmt:
+            return self._format_prompt_fast(prompt, voice)
+        else:
+            logging.warning("Warn: Using slow format")
+            return self._format_prompt_slow(prompt, voice)
+
+    def _chunk_text(self, text: str, max_len: int) -> list[str]:
+        """
+        Split `text` into chunks of length <= max_len, preferring boundaries in this order:
+        double newlines -> sentence enders -> spaces -> hard cut.
+        """
+        if len(text) <= max_len:
+            return [text]
+
+        chunks = []
+        start = 0
+        while start < len(text):
+            end = min(start + max_len, len(text))
+            window = text[start:end]
+
+            # Prefer paragraph-ish breaks
+            split_at = window.rfind("\n")
+            if split_at == -1 or split_at < max_len * 0.5:
+                # Prefer sentence boundaries
+                split_at = max(window.rfind("."), window.rfind("?"), window.rfind("!"))
+                if split_at != -1:
+                    split_at += 1  # include the punctuation
+            if split_at == -1 or split_at < max_len * 0.33:
+                # Prefer last comma
+                split_at = window.rfind(",")
+            if split_at == -1:
+                # Prefer last space
+                split_at = window.rfind(" ")
+
+            if split_at == -1:
+                split_at = len(window)
+
+            # Guard: split_at must be >= 1 to avoid infinite loop when
+            # the window starts with a comma or other non-whitespace
+            # non-sentence-ending character.  See DIAG.md for full trace.
+            if split_at == 0:
+                split_at = 1
+
+            chunk = text[start : start + split_at].strip()
+            if chunk:
+                chunks.append(chunk)
+
+            start = start + split_at
+            # Skip leading whitespace before next chunk
+            while start < len(text) and text[start].isspace():
+                start += 1
+
+        return chunks or [""]
+
+    async def predict(self, model_input: Any):
+        """Process a TTS request and yield audio bytes as an async generator.
+
+        Returns an async generator of bytes (raw 24kHz 16-bit PCM mono audio).
+        The server wraps this in a StreamingResponse.
+        """
+        req_id = str(model_input.get("request_id", uuid.uuid4()))
+        max_chunk_size = model_input.get("max_chunk_size", MAX_CHUNK_SIZE)
+        voice = model_input.get("voice", "tara")
+
+        # 1) Chunk the ORIGINAL prompt before formatting
+        original_prompt: str = model_input["prompt"]
+        chunks = self._chunk_text(original_prompt, max_chunk_size)
+        formatted_chunks = [
+            self.format_prompt(chunk, voice=voice) for chunk in chunks
+        ]
+
+        total_input_length = len(original_prompt)
+        logging.info(
+            f"Starting request_id {req_id} with total input length {total_input_length} "
+            f"split into {len(chunks)} chunk(s) (max {max_chunk_size} chars per chunk)."
+        )
+
+        # 2) Model params (carry across chunks)
+        temperature = model_input.get("temperature", 0.6)
+        top_p = model_input.get("top_p", 0.8)
+        max_tokens = model_input.get("max_tokens", 6144)
+        end_id = 128258  # hardcoded, same as original
+        repetition_penalty = model_input.get("repetition_penalty", 1.1)
+
+        start_time = time.time()
+
+        # 3) Stream each chunk sequentially (preserves original order)
+        for idx, formatted_chunk in enumerate(formatted_chunks):
+            logging.info(f"[{req_id}] Streaming chunk {idx + 1}/{len(chunks)} ")
+
+            token_gen = self._engine.generate(
+                prompt=formatted_chunk,
+                temperature=temperature,
+                top_p=top_p,
+                max_tokens=max_tokens,
+                end_id=end_id,
+                repetition_penalty=repetition_penalty,
+            )
+
+            # 4) Forward audio bytes as we receive them
+            async for chunk_bytes in tokens_decoder(
+                token_gen, req_id, start_time
+            ):
+                yield chunk_bytes
+
+        logging.info(f"[{req_id}] Completed streaming {len(chunks)} chunk(s).")
