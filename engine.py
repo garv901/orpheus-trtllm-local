@@ -124,11 +124,9 @@ class OrpheusEngine:
             step_count = 0
             async for step in result:
                 now = time.monotonic()
-                gap = now - last_yield
+                gap_ms = (now - last_yield) * 1000
                 step_count += 1
-                # H3: Log if token delivery stalls (>1s gap between yields)
-                # if gap > 1.0:
-                #     logger.warning("[DIAG] token_gap=%.3fs after step %d", gap, step_count)
+                logger.info("[LLM] step=%d latency=%.2fms", step_count, gap_ms)
                 last_yield = now
                 token_ids = step.outputs[0].token_ids_diff
                 custom_ns = []

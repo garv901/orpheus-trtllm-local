@@ -23,7 +23,7 @@ SNAC_DEVICE = os.environ.get("SNAC_DEVICE", "cuda")
 SNAC_MAX_BATCH = 64
 PREPROCESS_STREAM = torch.Stream(SNAC_DEVICE)
 MAX_CHARACTERS_INPUT = 6144
-MAX_CHUNK_SIZE = 280
+MAX_CHUNK_SIZE = 10**9  # chunking disabled by default; callers may override via request body
 
 SNAC_MODEL_PATH = os.environ.get(
     "SNAC_MODEL_PATH", str(Path(__file__).parent / "snac_24khz")
@@ -251,23 +251,12 @@ async def convert_to_audio(frame_ids: list[int]) -> bytes | None:
         PREPROCESS_STREAM.synchronize()  # only queue codes that are ready
         # sync_ms = (time.monotonic() - t0) * 1000
 
-    # H4: Time the SNAC batched decode
-    # t1 = time.monotonic()
+    t1 = time.monotonic()
     audio_hat = await model_snac.batch_snac_model.acall({"codes": codes})
-    # snac_ms = (time.monotonic() - t1) * 1000
+    snac_ms = (time.monotonic() - t1) * 1000
+    logging.info("[SNAC] frames=%d latency=%.2fms", n, snac_ms)
 
-    # H1: Time the blocking numpy call
-    # t2 = time.monotonic()
     audio_np = audio_hat.numpy(force=True)
-    # numpy_ms = (time.monotonic() - t2) * 1000
-
-    # Log if any step is slow (>5ms)
-    # if sync_ms > 5 or snac_ms > 50 or numpy_ms > 5:
-    #     logging.info(
-    #         "[DIAG] convert_to_audio: sync=%.1fms snac=%.1fms numpy=%.1fms",
-    #         sync_ms, snac_ms, numpy_ms,
-        # )
-
     audio_bytes = (audio_np * 32767).astype(np.int16).tobytes()
     return audio_bytes
 

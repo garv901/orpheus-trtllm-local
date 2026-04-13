@@ -1,0 +1,28 @@
+[project]
+name = "orpheus-trtllm-local"
+version = "0.1.0"
+description = "Local Orpheus TTS server on TensorRT-LLM (single-GPU port of Baseten's briton-based service)"
+requires-python = ">=3.10,<3.13"
+
+# TRT-LLM 1.2.0 transitively pins torch, numpy<2, transformers==4.57.3, mpi4py,
+# cuda-python>=13, tensorrt~=10.14, nvidia-nccl-cu13, etc. Don't repeat those
+# here — let TRT-LLM own them so a version bump stays consistent.
+#
+# System prerequisites on this machine (already satisfied):
+#   - NVIDIA driver 590.48.01 (CUDA 13 capable) — required for tensorrt_cu13
+#   - OpenMPI 4.1.2 (libopenmpi-dev) — mpi4py links against /lib/.../libmpi.so
+dependencies = [
+    "tensorrt-llm==1.2.0",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "snac==1.2.1",
+    "batched==0.1.4",
+    "einops",
+]
+
+[tool.uv]
+# TRT-LLM ships as pre-built Linux wheels only; no source builds.
+# Keep hash-checking on by default; disable only if a mirror mismatch forces it.
+
+[tool.uv.sources]
+# (placeholder — add index overrides here if PyPI is ever unreachable)

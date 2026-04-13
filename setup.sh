@@ -24,8 +24,6 @@ else
     echo "Tokenizer already exists, skipping."
 fi
 
-# Python deps
-echo "Installing Python dependencies..."
-pip install snac==1.2.1 batched==0.1.4 einops
+# Python deps are managed by uv — run `uv sync` (not handled here).
 
-echo "Setup complete."
+echo "Setup complete. Next: uv sync && bash run.sh"
